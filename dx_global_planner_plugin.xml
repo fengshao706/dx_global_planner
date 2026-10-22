@@ -1,0 +1,10 @@
+<library path="lib/libdx_global_planner">
+    <class name="dx_global_planner/DxGlobalPlanner"
+           type="dx_global_planner::DxGlobalPlanner"
+           base_class_type="mbf_costmap_core::CostmapPlanner">
+        <description>
+            MBF global planner plugin. 前端 YAstar 搜索（A* + 人工势场/SDF），
+            后端路径化简（DP 去冗余 + 弦优化）。动态雷达掩码待接入。
+        </description>
+    </class>
+</library>

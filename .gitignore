@@ -1,0 +1,5 @@
+*.md
+debug
+cmake-build-debug
+script
+.idea
