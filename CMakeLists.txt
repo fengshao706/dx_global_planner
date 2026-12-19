@@ -19,17 +19,12 @@ find_package(catkin REQUIRED COMPONENTS
   nav_core
   nav_msgs
   pluginlib
+  rm_msgs
   roscpp
   std_msgs
   tf
   visualization_msgs
 )
-
-## osqp-eigen：源码 make install 到 /usr/local 的独立 CMake 包，
-## 提供 OsqpEigenConfig.cmake + libOsqpEigen.so + OsqpEigen/OsqpEigen.h。
-## catkin 的默认搜索前缀不含 /usr/local，这里手动补上。
-list(APPEND CMAKE_PREFIX_PATH "/usr/local")
-find_package(OsqpEigen REQUIRED)
 
 ## System dependencies are found with CMake's conventions
 # find_package(Boost REQUIRED COMPONENTS system)
@@ -122,7 +117,7 @@ generate_messages(
 catkin_package(
   INCLUDE_DIRS include
   LIBRARIES ${PROJECT_NAME}
-  CATKIN_DEPENDS costmap_2d dx_map_server geometry_msgs mbf_costmap_core mbf_msgs message_runtime nav_core nav_msgs pluginlib roscpp std_msgs tf visualization_msgs
+  CATKIN_DEPENDS costmap_2d dx_map_server geometry_msgs mbf_costmap_core mbf_msgs message_runtime nav_core nav_msgs pluginlib rm_msgs roscpp std_msgs tf visualization_msgs
 )
 
 ###########
@@ -134,7 +129,6 @@ catkin_package(
 include_directories(
         include
         ${catkin_INCLUDE_DIRS}
-        ${OsqpEigen_INCLUDE_DIRS}
         ${VOLESTI_ROOT}/include
         ${VOLESTI_ROOT}/external/_deps/spectra-src/include
 )
@@ -143,8 +137,6 @@ include_directories(
  add_library(${PROJECT_NAME}
    src/planner_core.cpp
          src/yastar.cpp
-         src/sfcSquare.cpp
-         src/minimumSnap.cpp
  )
 
 ## Add cmake target dependencies of the library
@@ -168,19 +160,8 @@ add_dependencies(${PROJECT_NAME} ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EX
 # add_dependencies(${PROJECT_NAME}_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 
 ## Specify libraries to link a library or executable target against
-## OsqpEigen 链接目标：优先导入目标 OsqpEigen::OsqpEigen，其次用变量，
-## 兼容不同版本 Config 只暴露其中一种的情况
-set(DX_OSQP_LIBS "")
-if(TARGET OsqpEigen::OsqpEigen)
-  list(APPEND DX_OSQP_LIBS OsqpEigen::OsqpEigen)
-endif()
-if(OsqpEigen_LIBRARIES)
-  list(APPEND DX_OSQP_LIBS ${OsqpEigen_LIBRARIES})
-endif()
-
  target_link_libraries(${PROJECT_NAME}
    ${catkin_LIBRARIES}
-   ${DX_OSQP_LIBS}
  )
 
 #############

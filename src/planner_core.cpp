@@ -24,32 +24,25 @@
 #include <visualization_msgs/Marker.h>
 #include "dx_global_planner/sfc_gen.hpp"
 #include "dx_global_planner/optimizer.hpp"
+#include <rm_msgs/SetMincoLimits.h>
 
 namespace
 {
-// 规划耗时计时：makePlan 任意 return 路径都会在析构里写一行日志（µs）。
-// 未运行的阶段保持 t0 初值，差值为 0。
-struct PlanTimer
+  struct PlanTimer
 {
   using Clock = std::chrono::steady_clock;
 
-  Clock::time_point t0;   // makePlan 开始
-  Clock::time_point tA0, tA1;  // A*（initCostMap+search）
-  Clock::time_point tB0, tB1;  // 路径化简（simplify+simplifyPathHypot）
-  Clock::time_point tD0, tD1;  // 走廊生成（sfc_gen::convexCover 内的 firi + shortCut）
-  Clock::time_point tE0, tE1;  // MINCO setup（多面体顶点枚举 + 最短路初值的内层 L-BFGS）
-  Clock::time_point tC0, tC1;  // 轨迹求解（MINCO optimize 或 ms_.solve）
+  Clock::time_point t0;
+  Clock::time_point tA0, tA1;
+  Clock::time_point tB0, tB1;
+  Clock::time_point tD0, tD1;
+  Clock::time_point tE0, tE1;
+  Clock::time_point tC0, tC1;
 
   std::ofstream* out;
   std::string name;
   size_t waypoints = 0;
   size_t plan_pts = 0;
-  int backend = 0;   // 0=折线回退, 1=MinimumSnap, 2=MINCO
-
-  static const char* backendName(int b)
-  {
-    return (b == 2) ? "minco" : (b == 1) ? "snap" : "polyline";
-  }
 
   explicit PlanTimer(std::ofstream* o, std::string n)
     : out(o), name(std::move(n))
@@ -63,8 +56,6 @@ struct PlanTimer
     if (!out || !out->is_open())
       return;
     const auto now = Clock::now();
-    // 阶段只拍到起点、未拍到终点（提前 return）时，把终点补成返回时刻，
-    // 避免 tX1 仍是初值 t0 造成负耗时；未启动的阶段两值相等(0)。
     if (tA1 < tA0) tA1 = now;
     if (tB1 < tB0) tB1 = now;
     if (tD1 < tD0) tD1 = now;
@@ -73,7 +64,7 @@ struct PlanTimer
     const auto us = [](Clock::time_point a, Clock::time_point b) {
       return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
     };
-    // 列顺序 = 时间顺序；固定列宽 + 右对齐数字，保证逐列对齐
+
     *out << std::left << std::setw(20) << name << ' '
          << std::right
          << std::setw(10) << us(tA0, tA1) << ' '
@@ -83,13 +74,15 @@ struct PlanTimer
          << std::setw(10) << us(tC0, tC1) << ' '
          << std::setw(11) << us(t0, now) << ' '
          << std::setw(10) << waypoints << ' '
-         << std::setw(9) << plan_pts << ' '
-         << std::setw(10) << backendName(backend) << '\n';
+         << std::setw(9) << plan_pts << '\n';
     out->flush();
   }
 };
 
-// 半平面集合 {x : hp.row·[x,y,1] <= 0} → 多边形顶点（凸，按极角排序）
+/**@brief 将由多条直线围成的多边形转换为角点表示
+ *@param hp 直线方程集合
+ *@param verts 输出的角点集合
+ * **/
 inline bool polygonOfHalfPlanes(const Eigen::MatrixX3d& hp, std::vector<Eigen::Vector2d>& verts)
 {
   verts.clear();
@@ -143,9 +136,14 @@ inline bool polygonOfHalfPlanes(const Eigen::MatrixX3d& hp, std::vector<Eigen::V
   return verts.size() >= 3;
 }
 
-// 在轨迹上找距 p 最近的时刻，返回该时刻的位置/速度/加速度与最近距离。
-// 用于 MINCO 的投影热启动：新轨迹继承上一条轨迹在机器人处的速度与加速度，
-// 避免每次重规划都把机器人当成从静止重新起步（否则重规划频率高时会掐死参考时钟）。
+/**@brief 在轨迹上找距 p 最近的时刻，返回该时刻的位置/速度/加速度与最近距离
+ *@param traj 轨迹多项式
+ *@param p 查询点
+ *@param coarse_dt 粗搜索步长
+ *@param refine_ratio 精搜索步长相对于粗搜索的步长的比例
+ *@param pva 输出的结果，行为x,y，列为位置速度加速度
+ *@param dist 查询出来的点和待查询点之间的距离
+* **/
 inline bool projectOnTrajectory(const Trajectory<5>& traj, const Eigen::Vector2d& p,
                                 double coarse_dt, double refine_ratio,
                                 Eigen::Matrix<double, 2, 3>& pva, double& dist)
@@ -187,6 +185,16 @@ inline bool projectOnTrajectory(const Trajectory<5>& traj, const Eigen::Vector2d
   dist = std::sqrt(best_d2);
   return true;
 }
+
+constexpr double kMincoVelLimitMax = 10.0;
+constexpr double kMincoAccLimitMax = 20.0;
+
+double sanitizeLimit(double v, double upper, double fallback)
+{
+  if (!std::isfinite(v) || v <= 0.0 || v > upper)
+    return fallback;
+  return v;
+}
 }  // namespace
 
 namespace dx_global_planner
@@ -203,7 +211,7 @@ DxGlobalPlanner::~DxGlobalPlanner()
 
 void DxGlobalPlanner::initialize(std::string name, costmap_2d::Costmap2DROS* costmap_ros)
 {
-  (void)costmap_ros;  // 本插件不再读 costmap，地图改由 ESDF 话题提供
+  (void)costmap_ros;
   name_ = std::move(name);
   pnh_ = ros::NodeHandle("~/" + name_);
 
@@ -223,27 +231,17 @@ bool DxGlobalPlanner::initializeImpl()
   occ_threshold_ = load_param("occ_threshold", 0.5);
   mask_num_layers_ = load_param("mask_num_layers", 1);
   simplify_threshold_ = load_param("simplify_threshold", 0.1);
-  corridor_max_range_ = load_param("corridor_max_range", 5.0);
-  corridor_shrink_ = load_param("corridor_shrink", 0.0);
   enable_sfc_test_ = load_param("enable_sfc_test", true);
   sfc_progress_ = load_param("sfc_progress", 0.8);
   sfc_range_ = load_param("sfc_range", 1.5);
   sfc_point_stride_ = load_param("sfc_point_stride", 3);
-  snap_order_ = load_param("snap_order", 6);
-  snap_max_dx_ = load_param("snap_max_dx", 3);
-  snap_max_speed_ = load_param("snap_max_speed", 5.0);
-  snap_acc_ = load_param("snap_acc", 2.0);
-  snap_time_limit_ = load_param("snap_time_limit", 0.5);
-  snap_iter_ = load_param("snap_iter", 6);
-  ms_backend_ = load_param("ms_backend", 1);
-  snap_norm_time_ = load_param("snap_norm_time", true);
   trajectory_samples_ = load_param("trajectory_samples", 40);
   snap_start_enabled_ = load_param("snap_start_enabled", true);
   snap_start_search_radius_ = load_param("snap_start_search_radius", 0.5);
   snap_goal_enabled_ = load_param("snap_goal_enabled", true);
   snap_goal_search_radius_ = load_param("snap_goal_search_radius", 1.0);
-  traj_backend_ = load_param("traj_backend", 0);
-  minco_time_weight_ = load_param("minco_time_weight", 10.0);
+  minco_time_weight_ = sanitizeLimit(load_param("minco_time_weight", 10.0), 1.0e6, 10.0);
+  yaml_minco_time_weight_ = minco_time_weight_;
   minco_pos_weight_ = load_param("minco_pos_weight", 100.0);
   minco_vel_weight_ = load_param("minco_vel_weight", 10.0);
   minco_acc_weight_ = load_param("minco_acc_weight", 10.0);
@@ -254,8 +252,10 @@ bool DxGlobalPlanner::initializeImpl()
   minco_length_per_piece_ = load_param("minco_length_per_piece", 1.0);
   minco_max_iter_ = load_param("minco_max_iter", 500);
   minco_rel_cost_tol_ = load_param("minco_rel_cost_tol", 1.0e-3);
-  minco_max_vel_ = load_param("minco_max_vel", snap_max_speed_);
-  minco_max_acc_ = load_param("minco_max_acc", snap_acc_);
+  minco_max_vel_ = load_param("minco_max_vel", 5.0);
+  minco_max_acc_ = load_param("minco_max_acc", 2.0);
+  minco_max_vel_ = sanitizeLimit(minco_max_vel_, kMincoVelLimitMax, 5.0);
+  minco_max_acc_ = sanitizeLimit(minco_max_acc_, kMincoAccLimitMax, 2.0);
   minco_continuity_threshold_ = load_param("minco_continuity_threshold", 0.3);
   minco_traj_validity_ = load_param("minco_traj_validity", 2.0);
   minco_proj_resolution_ = load_param("minco_proj_resolution", 0.02);
@@ -266,22 +266,14 @@ bool DxGlobalPlanner::initializeImpl()
   astar_.setOccThs(occ_threshold_);
   astar_.setCostWeight(cost_weight_);
 
-  ms_.setOrder(snap_order_);
-  ms_.setMaxDx(snap_max_dx_);
-  ms_.setTL(snap_time_limit_);
-
-  // 全局路径 topic，rviz 直接查看：~/<name>/plan（如 /move_base_flex/DxGlobalPlanner/plan）
   plan_pub_ = pnh_.advertise<nav_msgs::Path>("plan", 1);
-  // 方形走廊 topic，rviz 查看：~/<name>/corridors
-  corridor_pub_ = pnh_.advertise<visualization_msgs::MarkerArray>("corridors", 1);
-  // sfc_gen 测试走廊 topic，rviz 查看：~/<name>/sfc_test
   sfc_test_pub_ = pnh_.advertise<visualization_msgs::MarkerArray>("sfc_test", 1);
-  // 平滑轨迹 topic，MPC/观察：~/<name>/traj_smooth
   traj_smooth_pub_ = pnh_.advertise<nav_msgs::Path>("traj_smooth", 1);
-  // 多项式系数 topic，MPC 直接求值：~/<name>/traj_poly
   traj_poly_pub_ = pnh_.advertise<DxPolynomialTrajectory>("traj_poly", 1);
 
-  // 规划耗时日志：debug/<YYYYMMDD_HHMMSS>.log，每次规划追加一行（µs）
+  set_minco_time_weight_server_ = pnh_.advertiseService(
+    "set_minco_limits", &DxGlobalPlanner::setMincoTimeWeightCallback, this);
+
   {
     const std::string pkg = ros::package::getPath("dx_global_planner");
     if (!pkg.empty())
@@ -310,14 +302,12 @@ bool DxGlobalPlanner::initializeImpl()
                     << std::setw(10) << "solve_us" << ' '
                     << std::setw(11) << "total_us" << ' '
                     << std::setw(10) << "waypoints" << ' '
-                    << std::setw(9) << "plan_pts" << ' '
-                    << std::setw(10) << "backend" << '\n';
+                    << std::setw(9) << "plan_pts" << '\n';
         log_stream_.flush();
       }
     }
   }
 
-  // ESDF 地图订阅：~/<name>/esdf_topic，默认 /dx_map_server/esdf
   esdf_sub_ = pnh_.subscribe(esdf_topic_, 1, &DxGlobalPlanner::esdfCallback, this);
   ROS_INFO("[%s] subscribing ESDF map: %s", name_.c_str(), esdf_topic_.c_str());
 
@@ -353,6 +343,43 @@ DxGlobalPlanner::EsdfSnapshotPtr DxGlobalPlanner::snapshotEsdf() const
   return esdf_latest_;
 }
 
+bool DxGlobalPlanner::setMincoTimeWeightCallback(rm_msgs::SetMincoLimits::Request& req,
+                                                 rm_msgs::SetMincoLimits::Response& res)
+{
+  const bool valid = req.use_yaml ||
+                     (std::isfinite(req.time_weight) && req.time_weight > 0.0 && req.time_weight <= 1.0e6);
+  double time_weight = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(time_weight_mutex_);
+    time_weight = (req.use_yaml || !valid) ? yaml_minco_time_weight_ : req.time_weight;
+    minco_time_weight_ = time_weight;
+  }
+
+  res.success = valid;
+  if (req.use_yaml)
+  {
+    ROS_INFO("[%s] MINCO time weight reset to yaml: %.3f", name_.c_str(), time_weight);
+  }
+  else if (valid)
+  {
+    ROS_INFO("[%s] MINCO time weight via service: %.3f", name_.c_str(), time_weight);
+  }
+  else
+  {
+    ROS_WARN("[%s] invalid MINCO time weight, reverted to yaml: %.3f",
+             name_.c_str(), time_weight);
+  }
+  return true;
+}
+
+  /**@brief mbf规划线程入口
+   *@param start 规划起始点
+   *@param goal 规划终点
+   *@param tolerance mbf的终点容差
+   *@param plan 输出的采样位姿点
+   *@param cost 代价
+   *@param message 人类可读结果消息
+   * **/
 uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
                                    const geometry_msgs::PoseStamped& goal,
                                    double tolerance,
@@ -360,13 +387,12 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
                                    double& cost,
                                    std::string& message)
 {
-  (void)tolerance;  // v1 未使用终点容差
+  (void)tolerance;  //未使用终点容差
   plan.clear();
   cost = 0.0;
   message.clear();
   cancel_requested_.store(false);
 
-  // 规划耗时日志（析构时写一行，覆盖所有 return 路径）
   PlanTimer pt(&log_stream_, name_);
 
   if (!initialized_ && !initializeImpl())
@@ -375,7 +401,15 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
     return mbf_msgs::GetPathResult::NOT_INITIALIZED;
   }
 
-  // 保护：必须先收到 ESDF 消息，否则不规划
+  const double max_vel_limit = minco_max_vel_;
+  const double max_acc_limit = minco_max_acc_;
+  double time_weight = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(time_weight_mutex_);
+    time_weight = minco_time_weight_;
+  }
+
+  //必须先收到ESDF消息，否则不规划
   const EsdfSnapshotPtr snap = snapshotEsdf();
   if (!snap)
   {
@@ -420,8 +454,6 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
   float gy = static_cast<float>(goal.pose.position.y);
 
   geometry_msgs::PoseStamped plan_start = start;
-  // 终点吸附后（如敌方占据目标）统一改用此副本，保证下游 fillPoses / tailPVA
-  // 用的都是吸附后的坐标 —— 否则末端会被 snapLastToGoal 钉回障碍里
   geometry_msgs::PoseStamped goal_used = goal;
 
   if (astar_.pointInObsticle(sx, sy)) //起点在障碍物里面就尝试寻找最近的非障碍物栅格作为起点
@@ -467,8 +499,8 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
     }
   }
 
-  pt.tA0 = std::chrono::steady_clock::now();  // A* 阶段开始（含势场初始化）
-  astar_.initCostMap();  // 由 ESDF 距离生成代价地图
+  pt.tA0 = std::chrono::steady_clock::now();  // A*阶段开始（含势场初始化）
+  astar_.initCostMap();  //由ESDF距离生成代价地图
 
   auto costMap = astar_.getCostMap();
 
@@ -478,7 +510,7 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
     return mbf_msgs::GetPathResult::CANCELED;
   }
 
-  // 起终点同一栅格：无需搜索，直接输出两端姿态
+  //起终点同一栅格的情况
   if (scx == gcx && scy == gcy)
   {
     plan.push_back(plan_start);
@@ -489,7 +521,7 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
   }
 
   auto raw = astar_.search(Eigen::Vector2f(sx, sy), Eigen::Vector2f(gx, gy));
-  pt.tA1 = std::chrono::steady_clock::now();  // A* 阶段结束
+  pt.tA1 = std::chrono::steady_clock::now();  //A*阶段结束
 
   if (cancel_requested_.load())
   {
@@ -497,18 +529,17 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
     return mbf_msgs::GetPathResult::CANCELED;
   }
 
-  // search 的失败哨兵：只返回 {start} 一个点
-  if (raw.size() < 2)
+  if (raw.size() < 2) //没有足够的A*点的情况
   {
     message = name_ + ": no valid path";
     ROS_WARN_STREAM(message);
     return mbf_msgs::GetPathResult::NO_PATH_FOUND;
   }
 
-  pt.tB0 = std::chrono::steady_clock::now();  // 路径化简开始
+  pt.tB0 = std::chrono::steady_clock::now();  //路径化简开始
   auto simplified = astar_.simplifyPath(raw, static_cast<float>(simplify_threshold_));
   auto waypoints = astar_.simplifyPathHypot(simplified);
-  pt.tB1 = std::chrono::steady_clock::now();  // 路径化简结束
+  pt.tB1 = std::chrono::steady_clock::now();  //路径化简结束
   if (waypoints.size() < 2)
   {
     message = name_ + ": simplified path is empty";
@@ -518,14 +549,8 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
 
   cost = astar_.getLength(waypoints);
 
-  // 回退可视化用的走廊（求解失败时 rviz 仍能看到）
-  corridor_ = sfc_.getCorridor(waypoints, static_cast<float>(corridor_max_range_),
-                               static_cast<float>(corridor_shrink_));
-
-  // 走廊生成：sfc_test 自检与 MINCO 后端都需要；hlines 提到外层供后端消费
   std::vector<Eigen::MatrixX3d> hlines;
-  const bool need_corridor = enable_sfc_test_ || traj_backend_ == 1;
-  if (need_corridor && !sfc_pc_.empty() && waypoints.size() >= 2 &&
+  if (!sfc_pc_.empty() && waypoints.size() >= 2 &&
       sfc_progress_ > 0.0 && sfc_range_ > 0.0)
   {
     std::vector<Eigen::Vector2d> sfc_path(waypoints.size());
@@ -538,68 +563,27 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
     sfc_gen::shortCut(hlines);
     pt.tD1 = std::chrono::steady_clock::now();
 
-    size_t uncovered = 0;
-    for (const Eigen::Vector2d& p : sfc_path)
-    {
-      bool covered = false;
-      for (const Eigen::MatrixX3d& hp : hlines)
-      {
-        if ((hp * Eigen::Vector3d(p.x(), p.y(), 1.0)).maxCoeff() <= 1e-6)
-        {
-          covered = true;
-          break;
-        }
-      }
-      if (!covered)
-        ++uncovered;
-    }
-
-    size_t obstacle_inside = 0;
-    for (const Eigen::Vector2d& p : sfc_pc_)
-    {
-      for (const Eigen::MatrixX3d& hp : hlines)
-      {
-        if ((hp * Eigen::Vector3d(p.x(), p.y(), 1.0)).maxCoeff() < -1e-6)
-        {
-          ++obstacle_inside;
-          break;
-        }
-      }
-    }
-
     const long sfc_us =
       std::chrono::duration_cast<std::chrono::microseconds>(pt.tD1 - pt.tD0).count();
-    if (uncovered != 0)
-      ROS_WARN("[%s] sfc_test: %zu waypoints outside every corridor", name_.c_str(), uncovered);
-    if (obstacle_inside != 0)
-      ROS_WARN("[%s] sfc_test: %zu obstacle points inside corridors", name_.c_str(), obstacle_inside);
 
     if (enable_sfc_test_)
       publishSfcTest(hlines);
   }
 
   std::vector<Eigen::Vector2f> sampled;
-  int backend_used = 0;  // 0=折线回退, 1=MinimumSnap, 2=MINCO
 
-  // ---- MINCO 后端：用 sfc_gen 半平面走廊 + 走廊/动力学/ESDF 罚项解光滑轨迹 ----
-  if (traj_backend_ == 1)
-  {
-    if (hlines.size() < 2)
-    {
-      ROS_WARN("[%s] minco: corridor unavailable (hlines=%zu), fallback to MinimumSnap",
-               name_.c_str(), hlines.size());
-    }
-    else
-    {
+      if (hlines.size() < 2)
+      {
+        message = name_ + ": corridor unavailable";
+        ROS_WARN("[%s] minco: corridor unavailable (hlines=%zu)", name_.c_str(), hlines.size());
+        return mbf_msgs::GetPathResult::NO_PATH_FOUND;
+      }
+
       Eigen::Matrix<double, 2, 3> headPVA;
       headPVA.col(0) = Eigen::Vector2d(plan_start.pose.position.x, plan_start.pose.position.y);
       headPVA.col(1).setZero();
       headPVA.col(2).setZero();
 
-      // 投影热启动：起点位置仍用机器人实际位姿（走廊硬约束锚在它上面），
-      // 但速度/加速度承接上一条轨迹在机器人处的投影点。
-      // 否则每次重规划都等于命令机器人从静止重新起步：重规划频率一高，
-      // 本地规划器的参考时钟每周期都被归零、只能走在轨迹开头，机器人就爬行。
       const Eigen::Vector2d goal_xy(goal_used.pose.position.x, goal_used.pose.position.y);
       bool warm_started = false;
       if (has_last_traj_ &&
@@ -616,51 +600,40 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
           headPVA.col(2) = proj.col(2);
 
           const double vel_norm = headPVA.col(1).norm();
-          if (minco_max_vel_ > 0.0 && vel_norm > minco_max_vel_)
-            headPVA.col(1) *= (minco_max_vel_ / vel_norm);
+          if (max_vel_limit > 0.0 && vel_norm > max_vel_limit)
+            headPVA.col(1) *= (max_vel_limit / vel_norm);
           const double acc_norm = headPVA.col(2).norm();
-          if (minco_max_acc_ > 0.0 && acc_norm > minco_max_acc_)
-            headPVA.col(2) *= (minco_max_acc_ / acc_norm);
+          if (max_acc_limit > 0.0 && acc_norm > max_acc_limit)
+            headPVA.col(2) *= (max_acc_limit / acc_norm);
 
           warm_started = true;
-          ROS_INFO_THROTTLE(1.0, "[%s] minco warm start: dist=%.3f |v|=%.2f |a|=%.2f age=%.2f",
-                            name_.c_str(), proj_dist, headPVA.col(1).norm(),
-                            headPVA.col(2).norm(),
-                            (ros::Time::now() - last_traj_stamp_).toSec());
         }
       }
-      if (!warm_started)
-      {
-        ROS_INFO_THROTTLE(1.0, "[%s] minco warm start off: has=%d age=%.2f",
-                          name_.c_str(), static_cast<int>(has_last_traj_),
-                          has_last_traj_
-                            ? (ros::Time::now() - last_traj_stamp_).toSec() : -1.0);
-      }
+
       Eigen::Matrix<double, 2, 3> tailPVA;
       tailPVA.col(0) = Eigen::Vector2d(goal_used.pose.position.x, goal_used.pose.position.y);
       tailPVA.col(1).setZero();
       tailPVA.col(2).setZero();
 
       Eigen::VectorXd magnitudeBounds(2);
-      magnitudeBounds << minco_max_vel_, minco_max_acc_;
+      magnitudeBounds << max_vel_limit, max_acc_limit;
       Eigen::VectorXd penaltyWeights(4);
       penaltyWeights << minco_pos_weight_, minco_vel_weight_,
                         minco_acc_weight_, minco_esdf_weight_;
 
-      pt.tE0 = std::chrono::steady_clock::now();  // MINCO setup 开始
+      pt.tE0 = std::chrono::steady_clock::now();
       const bool setup_ok = minco_opt_.setup(
-        minco_time_weight_, headPVA, tailPVA, hlines,
+        time_weight, headPVA, tailPVA, hlines,
         minco_length_per_piece_, minco_smooth_eps_, minco_integral_res_,
         magnitudeBounds, penaltyWeights, minco_max_iter_,
         esdf_field_, minco_safe_distance_);
-      pt.tE1 = std::chrono::steady_clock::now();  // MINCO setup 结束
+      pt.tE1 = std::chrono::steady_clock::now();
 
       Trajectory<5> minco_traj;
-      double minco_cost = 0.0;
-      pt.tC0 = std::chrono::steady_clock::now();  // 轨迹求解开始
+      pt.tC0 = std::chrono::steady_clock::now();
       if (setup_ok)
-        minco_cost = minco_opt_.optimize(minco_traj, minco_rel_cost_tol_);
-      pt.tC1 = std::chrono::steady_clock::now();  // 轨迹求解结束
+        minco_opt_.optimize(minco_traj, minco_rel_cost_tol_);
+      pt.tC1 = std::chrono::steady_clock::now();
 
       if (cancel_requested_.load())
       {
@@ -669,128 +642,53 @@ uint32_t DxGlobalPlanner::makePlan(const geometry_msgs::PoseStamped& start,
       }
 
       const int minco_pieces = minco_traj.getPieceNum();
-      if (setup_ok && minco_pieces > 0)
+      if (!setup_ok || minco_pieces <= 0)
       {
-        Eigen::MatrixXd xs(minco_pieces, 6);
-        Eigen::MatrixXd ys(minco_pieces, 6);
-        std::vector<double> seg_times(static_cast<size_t>(minco_pieces));
-        for (int k = 0; k < minco_pieces; ++k)
-        {
-          const Piece<5>& pc = minco_traj[k];
-          const Piece<5>::CoefficientMat& cm = pc.getCoeffMat();
-          xs.row(k) = cm.row(0);  // col0=最高次，与 DxPolynomialTrajectory 约定一致
-          ys.row(k) = cm.row(1);
-          seg_times[static_cast<size_t>(k)] = pc.getDuration();
-        }
-
-        // MINCO 系数已是段内物理秒基，normT 必须为 false
-        if (buildTrajectoryPlan(xs, ys, seg_times, trajectory_samples_, false,
-                                plan_start, goal_used, frame, plan, sampled))
-        {
-          cost = astar_.getLength(sampled);
-          backend_used = 2;
-
-          std::vector<geometry_msgs::PoseStamped> smooth_poses;
-          std::vector<Eigen::Vector2f> smooth_pts;
-          if (buildTrajectoryPlan(xs, ys, seg_times, 11, false,
-                                  plan_start, goal_used, frame, smooth_poses, smooth_pts))
-          {
-            publishSmoothTraj(smooth_poses, start.header);
-          }
-
-          publishPolynomialTraj(xs, ys, seg_times, false, plan_start, frame);
-
-          // 存下本条轨迹供下一次重规划做投影热启动
-          last_traj_ = minco_traj;
-          last_traj_stamp_ = ros::Time::now();
-          last_goal_ = goal_xy;
-          has_last_traj_ = true;
-
-          ROS_INFO("[%s] minco: pieces=%d cost=%.3f",
-                   name_.c_str(), minco_pieces, minco_cost);
-        }
-        else
-        {
-          ROS_WARN("[%s] minco: sampling failed, fallback to MinimumSnap", name_.c_str());
-        }
-      }
-      else
-      {
-        ROS_WARN("[%s] minco: setup=%d pieces=%d, fallback to MinimumSnap",
+        message = name_ + ": minco setup/optimize failed";
+        ROS_WARN("[%s] minco: setup=%d pieces=%d",
                  name_.c_str(), static_cast<int>(setup_ok), minco_pieces);
+        return mbf_msgs::GetPathResult::NO_PATH_FOUND;
       }
-    }
-  }
 
-  // ---- Minimum Snap 后端：从简化路径解平滑轨迹 ----
-  MinimumSnap::SolveInput input;
-  input.setPath(waypoints);                        // 终点自动设 vxvy=0（到点停车）
-  input.setMaxSpeed(static_cast<float>(snap_max_speed_));
-  input.setMaxAcc(static_cast<float>(snap_acc_));
-  input.setMaxCorridorRange(static_cast<float>(corridor_max_range_));
-  input.setCorridorShrink(static_cast<float>(corridor_shrink_));
-  input.setCollisionCheckIter(snap_iter_);
-  input.setNormTime(snap_norm_time_);
-  input.setBackend(static_cast<MinimumSnap::Backend>(ms_backend_));
-  MinimumSnap::SolveOutput traj;
-  if (backend_used == 0)
-  {
-    pt.tC0 = std::chrono::steady_clock::now();  // 轨迹生成开始
-    traj = ms_.solve(input);
-    pt.tC1 = std::chrono::steady_clock::now();  // 轨迹生成结束
-  }
+      Eigen::MatrixXd xs(minco_pieces, 6);
+      Eigen::MatrixXd ys(minco_pieces, 6);
+      std::vector<double> seg_times(static_cast<size_t>(minco_pieces));
+      for (int k = 0; k < minco_pieces; ++k)
+      {
+        const Piece<5>& pc = minco_traj[k];
+        const Piece<5>::CoefficientMat& cm = pc.getCoeffMat();
+        xs.row(k) = cm.row(0);
+        ys.row(k) = cm.row(1);
+        seg_times[static_cast<size_t>(k)] = pc.getDuration();
+      }
 
-  if (cancel_requested_.load())
-  {
-    message = name_ + ": Cancel plan";
-    return mbf_msgs::GetPathResult::CANCELED;
-  }
+      if (!buildTrajectoryPlan(xs, ys, seg_times, trajectory_samples_,
+                               plan_start, goal_used, frame, plan, sampled))
+      {
+        message = name_ + ": minco sampling failed";
+        ROS_WARN("[%s] minco: sampling failed", name_.c_str());
+        return mbf_msgs::GetPathResult::NO_PATH_FOUND;
+      }
 
-  if (traj.success && traj.path.size() >= 2 &&
-      buildTrajectoryPlan(traj.coefficients.first, traj.coefficients.second,
-                          traj.timeAllocated, trajectory_samples_, snap_norm_time_,
-                          plan_start, goal_used, frame, plan, sampled))
-  {
-    // 成功：高分辨率采样轨迹作为 plan（pid 跟随 + rviz 观察）
-    cost = astar_.getLength(sampled);
+      cost = astar_.getLength(sampled);
 
-    // 平滑轨迹（多项式每段11点）→ ~<name>/traj_smooth，供 MPC 后续订阅
-    std::vector<geometry_msgs::PoseStamped> smooth_poses;
-    std::vector<Eigen::Vector2f> smooth_pts;
-    if (buildTrajectoryPlan(traj.coefficients.first, traj.coefficients.second,
-                            traj.timeAllocated, 11, snap_norm_time_,
-                            plan_start, goal_used, frame, smooth_poses, smooth_pts))
-    {
-      publishSmoothTraj(smooth_poses, start.header);
-    }
+      std::vector<geometry_msgs::PoseStamped> smooth_poses;
+      std::vector<Eigen::Vector2f> smooth_pts;
+      if (buildTrajectoryPlan(xs, ys, seg_times, 11,
+                              plan_start, goal_used, frame, smooth_poses, smooth_pts))
+      {
+        publishSmoothTraj(smooth_poses, start.header);
+      }
 
-    // 多项式系数（段内物理秒基）→ ~<name>/traj_poly，供 MPC 直接求值
-    publishPolynomialTraj(traj, plan_start, frame);
+      publishPolynomialTraj(xs, ys, seg_times, plan_start, frame);
 
-    // 求解迭代实际使用的飞行走廊 → ~<name>/corridors
-    publishCorridors(traj.corridor);
-    backend_used = 1;
-  }
-  else if (backend_used == 0)
-  {
-    // 后端失败/超时（或采样失败）→ 回退普通折线，保证规划不中断
-    fillPoses(waypoints, {}, plan_start, goal_used, frame, plan, true);
-    cost = astar_.getLength(waypoints);
-    publishCorridors(corridor_.corridor);
-  }
+      last_traj_ = minco_traj;
+      last_traj_stamp_ = ros::Time::now();
+      last_goal_ = goal_xy;
+      has_last_traj_ = true;
 
   pt.waypoints = waypoints.size();
   pt.plan_pts = plan.size();
-  pt.backend = backend_used;
-
-  const std::vector<Eigen::Vector2f>& backend_pts =
-    (backend_used == 2) ? sampled : traj.path;
-  ROS_INFO_THROTTLE(1.0, "[%s] plan pts=%zu waypoints=%zu backend=%s trajPts=%zu traj0=(%.2f,%.2f)",
-                    name_.c_str(), plan.size(), waypoints.size(),
-                    PlanTimer::backendName(backend_used),
-                    backend_pts.size(),
-                    backend_pts.empty() ? 0.f : backend_pts.front().x(),
-                    backend_pts.empty() ? 0.f : backend_pts.front().y());
 
   publishPlan(plan);
 
@@ -803,47 +701,9 @@ void DxGlobalPlanner::publishPlan(const std::vector<geometry_msgs::PoseStamped>&
   if (!plan_pub_ || plan.empty())
     return;
   nav_msgs::Path path_msg;
-  path_msg.header = plan.front().header;  // frame_id / stamp 与起始 pose 一致
+  path_msg.header = plan.front().header;
   path_msg.poses = plan;
   plan_pub_.publish(path_msg);
-}
-
-void DxGlobalPlanner::publishCorridors(const std::vector<SfcSquare::PointPair>& corridor)
-{
-  if (!corridor_pub_ || corridor.empty())
-    return;
-
-  const std::string& frame = map_frame_;
-  visualization_msgs::MarkerArray markers;
-  markers.markers.reserve(corridor.size());
-
-  for (size_t i = 0; i < corridor.size(); ++i)
-  {
-    const auto& pp = corridor[i];  // (x0, y0, x1, y1)
-    visualization_msgs::Marker m;
-    m.header.frame_id = frame;
-    m.header.stamp = ros::Time::now();
-    m.ns = "corridors";
-    m.id = static_cast<int>(i);
-    m.type = visualization_msgs::Marker::LINE_STRIP;
-    m.action = visualization_msgs::Marker::ADD;
-    m.pose.orientation.w = 1.0;
-    m.scale.x = 0.05;                       // 线宽
-    m.color.r = 0.0f; m.color.g = 1.0f; m.color.b = 0.8f; m.color.a = 0.9f;
-    m.lifetime = ros::Duration(0.5);        // 半秒后自动清除，不叠加历史走廊
-
-    auto point = [](float x, float y) {
-      geometry_msgs::Point p;
-      p.x = x; p.y = y; p.z = 0.0;
-      return p;
-    };
-    // 闭合矩形用 LINE_STRIP 需要 5 个点（首尾重合）
-    m.points = {point(pp[0], pp[1]), point(pp[2], pp[1]),
-                point(pp[2], pp[3]), point(pp[0], pp[3]),
-                point(pp[0], pp[1])};
-    markers.markers.push_back(std::move(m));
-  }
-  corridor_pub_.publish(markers);
 }
 
 void DxGlobalPlanner::publishSfcTest(const std::vector<Eigen::MatrixX3d>& hlines)
@@ -886,7 +746,6 @@ void DxGlobalPlanner::publishSfcTest(const std::vector<Eigen::MatrixX3d>& hlines
     markers.markers.push_back(std::move(m));
   }
 
-  // 上次多发、这次不再需要的多边形要显式删除（常驻 marker 不会自己过期）
   for (int id = nextId; id < sfc_test_marker_count_; ++id)
   {
     visualization_msgs::Marker del;
@@ -910,31 +769,19 @@ void DxGlobalPlanner::publishSmoothTraj(const std::vector<geometry_msgs::PoseSta
     return;
   nav_msgs::Path msg;
   msg.header = header;
-  msg.poses = poses;  // 起点沿用 start.header（含 time_from_start）
+  msg.poses = poses;
   traj_smooth_pub_.publish(msg);
-}
-
-void DxGlobalPlanner::publishPolynomialTraj(const MinimumSnap::SolveOutput& traj,
-                                            const geometry_msgs::PoseStamped& start,
-                                            const std::string& frame)
-{
-  if (!traj.success)
-    return;
-  publishPolynomialTraj(traj.coefficients.first, traj.coefficients.second,
-                        traj.timeAllocated, snap_norm_time_, start, frame);
 }
 
 void DxGlobalPlanner::publishPolynomialTraj(const Eigen::MatrixXd& xs,
                                             const Eigen::MatrixXd& ys,
                                             const std::vector<double>& segTimes,
-                                            bool normT,
                                             const geometry_msgs::PoseStamped& start,
                                             const std::string& frame)
 {
   if (!traj_poly_pub_)
     return;
 
-  // xs/ys 为 [N, order]，col0=最高次
   if (xs.rows() <= 0 || xs.rows() != ys.rows() || xs.cols() != ys.cols() ||
       static_cast<size_t>(xs.rows()) != segTimes.size())
     return;
@@ -950,34 +797,26 @@ void DxGlobalPlanner::publishPolynomialTraj(const Eigen::MatrixXd& xs,
   msg.durations = segTimes;
   msg.coefficients.reserve(static_cast<size_t>(segments) * 2 * order);
 
-  // normT=false 时系数已是段内物理秒基，直接用；
-  // normT=true 时为段内归一化 τ∈[0,1] 基，列 j 对应幂次 m=order-1-j，
-  // 换算成物理秒基需除以 T^m。
-  auto push = [&](double c, int j, double T) {
-    const int m = order - 1 - j;
-    const double s = (normT && T > 0.0) ? std::pow(T, m) : 1.0;
-    msg.coefficients.push_back(c / s);
-  };
-
   for (int k = 0; k < segments; ++k)
   {
-    const double T = segTimes[static_cast<size_t>(k)];
-    for (int j = 0; j < order; ++j) push(xs(k, j), j, T);  // 段 k 的 x 系数（高→低）
-    for (int j = 0; j < order; ++j) push(ys(k, j), j, T);  // 段 k 的 y 系数（高→低）
+    for (int j = 0; j < order; ++j)
+      msg.coefficients.push_back(xs(k, j));
+    for (int j = 0; j < order; ++j)
+      msg.coefficients.push_back(ys(k, j));
   }
 
   traj_poly_pub_.publish(msg);
 }
 
 bool DxGlobalPlanner::buildTrajectoryPlan(const Eigen::MatrixXd& xs, const Eigen::MatrixXd& ys,
-                                          const std::vector<double>& segTimes, int div, bool normT,
+                                          const std::vector<double>& segTimes, int div,
                                           const geometry_msgs::PoseStamped& start,
                                           const geometry_msgs::PoseStamped& goal,
                                           const std::string& frame,
                                           std::vector<geometry_msgs::PoseStamped>& plan,
                                           std::vector<Eigen::Vector2f>& sampled)
 {
-  // 校验：每段系数数量一致，且与时间分段数量匹配（分段的 rows 数 = 时间数）
+  //校验
   if (div < 1 || segTimes.empty() || xs.cols() == 0 || xs.rows() != ys.rows() ||
       xs.cols() != ys.cols() || segTimes.size() != static_cast<size_t>(xs.rows()))
     return false;
@@ -994,15 +833,10 @@ bool DxGlobalPlanner::buildTrajectoryPlan(const Eigen::MatrixXd& xs, const Eigen
     for (int i = 0; i <= div; ++i)
     {
       if (i > 0) total += T / div;
-      // 前段的最后一点与后段起点重合，去掉以去重（末尾段保留终点）
       if (k + 1 < xs.rows() && i == div)
         continue;
 
-      // 多项式系数按幂次从高到低存放，Horner 求值。
-      // normT=true 时系数是段内归一化 τ∈[0,1] 基，求值不复乘段时长；
-      // 时间戳始终按物理时间累加（与 normT 无关）。
-      const double t = normT ? (i / static_cast<double>(div))
-                             : (i / static_cast<double>(div)) * T;
+      const double t = (i / static_cast<double>(div)) * T;
       double px = 0.0, py = 0.0;
       for (int j = 0; j < xs.cols(); ++j)
       {
@@ -1040,14 +874,12 @@ void DxGlobalPlanner::fillPoses(const std::vector<Eigen::Vector2f>& pts, const s
 
     if (i + 1 < pts.size())
     {
-      // 中间点朝向指向下一个轨迹点
       const float dx = pts[i + 1].x() - pts[i].x();
       const float dy = pts[i + 1].y() - pts[i].y();
       pose.pose.orientation = yawToQuat(std::atan2(dy, dx));
     }
     else
     {
-      // 终点保留 goal 期望姿态，可选钉到精确目标坐标
       pose.pose.orientation = goal.pose.orientation;
       if (snapLastToGoal)
       {
@@ -1066,7 +898,6 @@ void DxGlobalPlanner::fillPoses(const std::vector<Eigen::Vector2f>& pts, const s
 bool DxGlobalPlanner::cancel()
 {
   cancel_requested_.store(true);
-  // 取消后旧轨迹不再代表机器人的运动意图，热启动必须失效
   has_last_traj_ = false;
   return true;
 }
@@ -1090,8 +921,6 @@ bool DxGlobalPlanner::refreshMap(const EsdfSnapshot& snap)
   if (occupancy_mask_.size() != static_cast<size_t>(w) * h)
     occupancy_mask_.resize(static_cast<size_t>(w) * h);
 
-  // ESDF 语义：distance 为格心到最近障碍的欧氏距离(米)，障碍格 ≈ 0。
-  // 阈值内 → 墙(0)，其余自由(255)。同一阈值也交给 A* 作硬碰撞判据。
   const float thr = (obstacle_distance_threshold_ > 0.f)
                       ? obstacle_distance_threshold_
                       : static_cast<float>(0.5 * res);
@@ -1103,8 +932,6 @@ bool DxGlobalPlanner::refreshMap(const EsdfSnapshot& snap)
   sfc_high_ = Eigen::Vector2d(ox + static_cast<double>(w) * res,
                               oy + static_cast<double>(h) * res);
   sfc_pc_.clear();
-  if (enable_sfc_test_ || traj_backend_ == 1)
-  {
     const unsigned int pstride = static_cast<unsigned int>(std::max(1, sfc_point_stride_));
     for (unsigned int by = 0; by < h; by += pstride)
     {
@@ -1132,21 +959,10 @@ bool DxGlobalPlanner::refreshMap(const EsdfSnapshot& snap)
         }
       }
     }
-  }
 
-  // v1 每次规划整图重建（setMap 重新分配 occMap/costMap/nodeMap）。
-  // TODO(wjr) 优化：尺寸不变时只在已分配的 occMap 上就地刷值，省去每帧分配。
   astar_.setMap(static_cast<int>(w), static_cast<int>(h), occupancy_mask_.data());
   astar_.setMaskNumLayers(mask_num_layers_);
-  // 代价地图直接来自 ESDF 距离：cost = 1/d + 1，不再自造 1/d 势场
   astar_.setDistanceField(snap.distance, static_cast<int>(w), static_cast<int>(h), thr);
-
-  // 同一张 0=墙 图喂给后端方形走廊生成器，坐标系与 YAstar 一致（世界系，原点=地图原点）
-  sfc_.setMap(static_cast<int>(w), static_cast<int>(h), occupancy_mask_.data(),
-              static_cast<float>(res), Eigen::Vector2f(static_cast<float>(ox), static_cast<float>(oy)));
-  // Minimum Snap 内部复用同一张图（含碰撞检测），坐标系同为世界系
-  ms_.setMap(sfc_.map, static_cast<float>(res),
-             static_cast<float>(ox), static_cast<float>(oy));
 
   map_w_ = w;
   map_h_ = h;
@@ -1215,5 +1031,4 @@ geometry_msgs::Quaternion DxGlobalPlanner::yawToQuat(double yaw)
 
 }  // namespace dx_global_planner
 
-// 导出给 pluginlib：base_class_type 必须与 MBF 的加载器完全一致
 PLUGINLIB_EXPORT_CLASS(dx_global_planner::DxGlobalPlanner, mbf_costmap_core::CostmapPlanner)

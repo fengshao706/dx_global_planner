@@ -241,10 +241,10 @@ namespace firi
                                         optData,
                                         paramsMVIE);
 
-        if (ret < 0)
-        {
-            printf("FIRI WARNING: %s\n", lbfgs::lbfgs_strerror(ret));
-        }
+        // if (ret < 0)
+        // {
+        //     printf("FIRI WARNING: %s\n", lbfgs::lbfgs_strerror(ret));
+        // }
 
         p = x.head<2>() + interior;
         L(0, 0) = x(2) * x(2);

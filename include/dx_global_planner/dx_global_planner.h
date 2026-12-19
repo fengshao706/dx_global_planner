@@ -20,14 +20,14 @@
 #include <geometry_msgs/PoseStamped.h>
 #include <mbf_costmap_core/costmap_planner.h>
 #include <nav_msgs/Path.h>
+#include <rm_msgs/SetMincoLimits.h>
 #include <ros/console.h>
 #include <ros/publisher.h>
+#include <ros/service_server.h>
 #include <ros/subscriber.h>
 #include <visualization_msgs/MarkerArray.h>
 
-#include "minimumSnap.hpp"
 #include "optimizer.hpp"
-#include "sfcSquare.hpp"
 #include "yastar.hpp"
 
 namespace dx_global_planner
@@ -91,6 +91,9 @@ private:
   // 取最新快照；尚未收到返回空
   EsdfSnapshotPtr snapshotEsdf() const;
 
+  bool setMincoTimeWeightCallback(rm_msgs::SetMincoLimits::Request& req,
+                                  rm_msgs::SetMincoLimits::Response& res);
+
 
 
   // 真正的初始化；幂等
@@ -110,32 +113,22 @@ private:
   // 发布全局路径（~<name>/plan，供 rviz 查看）
   void publishPlan(const std::vector<geometry_msgs::PoseStamped>& plan);
 
-  // 发布方形走廊（~<name>/corridors，MarkerArray，供 rviz 查看）
-  void publishCorridors(const std::vector<SfcSquare::PointPair>& corridor);
-
   // 发布 sfc_gen::convexCover 生成的半平面走廊（~<name>/sfc_test，MarkerArray，供 rviz 查看）
   void publishSfcTest(const std::vector<Eigen::MatrixX3d>& hlines);
 
   // 发布平滑轨迹（~<name>/traj_smooth，供未来 MPC 控制器订阅/观察）
   void publishSmoothTraj(const std::vector<geometry_msgs::PoseStamped>& poses, const std_msgs::Header& header);
 
-  // 发布多项式系数（~<name>/traj_poly，段内物理秒基，供 MPC 直接求值）
-  void publishPolynomialTraj(const MinimumSnap::SolveOutput& traj,
-                             const geometry_msgs::PoseStamped& start,
-                             const std::string& frame);
-
-  // 发布多项式系数（公共入口）；xs/ys 为 [N, order]，col0=最高次；
-  // normT=true 表示系数是段内归一化 tau∈[0,1] 基，需按 T^m 换算成物理秒基。
+  // 发布多项式系数；xs/ys 为 [N, order]，col0=最高次
   void publishPolynomialTraj(const Eigen::MatrixXd& xs, const Eigen::MatrixXd& ys,
-                             const std::vector<double>& segTimes, bool normT,
+                             const std::vector<double>& segTimes,
                              const geometry_msgs::PoseStamped& start,
                              const std::string& frame);
 
-  // 把 MinimumSnap 多项式系数按 div 细分重采样成稠密轨迹点 + 时间，
+  // 把多项式系数按 div 细分重采样成稠密轨迹点 + 时间，
   // 并组 plan；sample 出点集存 sampled 供 cost 计算。
-  // normT 为 true 时系数是段内归一化 τ∈[0,1] 基，求值用 τ=i/div（不复乘段时长）
   bool buildTrajectoryPlan(const Eigen::MatrixXd& xs, const Eigen::MatrixXd& ys,
-                           const std::vector<double>& segTimes, int div, bool normT,
+                           const std::vector<double>& segTimes, int div,
                            const geometry_msgs::PoseStamped& start, const geometry_msgs::PoseStamped& goal,
                            const std::string& frame, std::vector<geometry_msgs::PoseStamped>& plan,
                            std::vector<Eigen::Vector2f>& sampled);
@@ -156,15 +149,11 @@ private:
   mutable std::mutex esdf_mutex_;
   EsdfSnapshotPtr esdf_latest_;
 
+  ros::ServiceServer set_minco_time_weight_server_;
+  mutable std::mutex time_weight_mutex_;
+
   // 算法对象（组合，不继承）
   YAstar astar_;
-
-  // 后端方形走廊生成器（为 Minimum Snap/QP 轨迹优化提供凸约束）
-  SfcSquare sfc_;
-  SfcSquare::CorridorOutput corridor_;  // 最近一次规划算出的方形走廊（求解失败回退时可视化用）
-
-  // 后端轨迹优化：Minimum Snap（内部自带 SfcSquare，走廊由求解过程维护）
-  MinimumSnap ms_;
 
   // 后端轨迹优化：2D MINCO + 走廊/动力学/ESDF 罚项（L-BFGS）
   optimizer::Optimizer minco_opt_;
@@ -182,8 +171,6 @@ private:
   double occ_threshold_{0.5};             // YAstar 占用阈值
   int mask_num_layers_{1};                // 掩码层数，给后续雷达掩码预留
   double simplify_threshold_{0.1};        // 路径化简阈值(米)
-  double corridor_max_range_{5.0};        // 方形走廊最大边长(米)，有界以免扩张整图
-  double corridor_shrink_{0.0};           // 方形走廊内收(米)
 
   // sfc_gen::convexCover 测试开关与参数
   bool enable_sfc_test_{false};
@@ -195,15 +182,6 @@ private:
   std::string esdf_topic_{"/dx_map_server/esdf"};  // ESDF 话题
   float obstacle_distance_threshold_{0.f};         // distance < 此值记为墙；<=0 时取 0.5*resolution
 
-  // Minimum Snap 求解参数
-  int snap_order_{6};                     // 多项式阶数(建议5~6稳定)
-  int snap_max_dx_{3};                    // 最大导数阶数
-  double snap_max_speed_{5.0};            // 时间分配用最大速度(m/s)
-  double snap_acc_{2.0};                  // 时间分配用最大加速度(m/s²)
-  double snap_time_limit_{0.5};           // 求解时间上限(秒)，防止拖慢规划线程
-  int snap_iter_{6};                      // 碰撞迭代次数(插点+收缩走廊，ridge 提速后可给足)
-  int ms_backend_{1};                     // 1=OSQPCorridor, 2=OSQPPath, 3=Close
-  bool snap_norm_time_{true};             // 段内归一化时间：消除远距离时长带来的数值病态
   int trajectory_samples_{40};            // 高分辨率采样：每段再细分采样数
   bool snap_start_enabled_{true};         // 起点被占时是否吸附到最近自由格
   double snap_start_search_radius_{0.5};  // 吸附搜索半径(米)
@@ -211,8 +189,8 @@ private:
   double snap_goal_search_radius_{1.0};   // 终点吸附搜索半径(米)，敌方占一片时要够大
 
   // ---- MINCO 后端参数 ----
-  int traj_backend_{0};                   // 0=MinimumSnap(默认), 1=MINCO
   double minco_time_weight_{10.0};        // rho，时间正则权重
+  double yaml_minco_time_weight_{10.0};
   double minco_pos_weight_{100.0};        // 走廊半平面罚权重
   double minco_vel_weight_{10.0};         // 速度罚权重
   double minco_acc_weight_{10.0};         // 加速度罚权重
@@ -244,9 +222,8 @@ private:
   Eigen::Vector2d sfc_low_{0.0, 0.0};
   Eigen::Vector2d sfc_high_{0.0, 0.0};
 
-  // 发布器（~<name>/plan、~<name>/corridors、~<name>/sfc_test、~<name>/traj_smooth、~<name>/traj_poly）
+  // 发布器（~<name>/plan、~<name>/sfc_test、~<name>/traj_smooth、~<name>/traj_poly）
   ros::Publisher plan_pub_;
-  ros::Publisher corridor_pub_;
   ros::Publisher sfc_test_pub_;
 
   // 上次发布的 sfc_test marker 数量，用于删除常驻 marker 中多出来的 id
